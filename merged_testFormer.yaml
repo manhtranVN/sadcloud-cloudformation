@@ -1,0 +1,1333 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Metadata:
+  Generator: former2
+Description: ''
+Parameters:
+  LatestAmiId:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ami-amazon-linux-latest/amzn2-ami-hvm-x86_64-gp2
+Resources:
+  EC2VPC:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: 10.0.0.0/16
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      InstanceTenancy: default
+      Tags:
+      - Key: Name
+        Value: !Sub '${SNSTopic.TopicName}_vpc'
+  EC2Subnet:
+    Type: AWS::EC2::Subnet
+    Properties:
+      AvailabilityZone: !Sub '${AWS::Region}a'
+      CidrBlock: 10.0.3.0/24
+      VpcId: !Ref 'EC2VPC'
+      MapPublicIpOnLaunch: true
+      Tags:
+      - Key: Name
+        Value: !Sub '${SNSTopic.TopicName}_subnet'
+  EC2Subnet2:
+    Type: AWS::EC2::Subnet
+    Properties:
+      AvailabilityZone: !Sub '${AWS::Region}b'
+      CidrBlock: 10.0.4.0/24
+      VpcId: !Ref 'EC2VPC'
+      MapPublicIpOnLaunch: false
+  MyVolume:
+    Type: 'AWS::EC2::Volume'
+    Properties:
+      AvailabilityZone: !GetAtt EC2Subnet.AvailabilityZone
+      Size: 1
+      VolumeType: gp3
+      Tags:
+        - Key: Name
+          Value: Sadcloud_EBS_Volume
+
+  # 2. The ra vao cap them quyen tu chup anh va xem anh
+  LambdaExecutionRole:
+    Type: 'AWS::IAM::Role'
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: EBSSnapshotPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - ec2:CreateSnapshot
+                  - ec2:DescribeSnapshots
+                  - ec2:ModifySnapshotAttribute
+                  - logs:CreateLogGroup
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                  - ses:PutIdentityPolicy
+                  - ses:DeleteIdentityPolicy
+                Resource: '*'
+
+  # 3. Lambda lam tu A den Z
+  MakeSnapshotPublicLambda:
+    Type: 'AWS::Lambda::Function'
+    Properties:
+      Handler: index.handler
+      Role: !GetAtt LambdaExecutionRole.Arn
+      Runtime: python3.9
+      Timeout: 300 # Cho phep lam viec toi da 5 phut vi doi chup anh hoi lau
+      Code:
+        ZipFile: |
+          import boto3
+          import cfnresponse
+
+          def handler(event, context):
+              try:
+                  ec2 = boto3.client('ec2')
+                  
+                  if event['RequestType'] == 'Create':
+                      vol_id = event['ResourceProperties']['VolumeId']
+
+                      # Buoc A: Tu tay chup anh
+                      snap = ec2.create_snapshot(VolumeId=vol_id, Description='Public Snapshot do Lambda chup')
+                      snap_id = snap['SnapshotId']
+
+                      # Buoc B: Doi anh chup xong
+                      waiter = ec2.get_waiter('snapshot_completed')
+                      waiter.wait(SnapshotIds=[snap_id])
+
+                      # Buoc C: Mo public
+                      ec2.modify_snapshot_attribute(
+                          Attribute='createVolumePermission',
+                          OperationType='add',
+                          SnapshotId=snap_id,
+                          GroupNames=['all']
+                      )
+
+                      cfnresponse.send(event, context, cfnresponse.SUCCESS, {'SnapshotId': snap_id})
+
+                  else:
+                      # Bao thanh cong khi xoa Stack
+                      cfnresponse.send(event, context, cfnresponse.SUCCESS, {})
+
+              except Exception as e:
+                  print("Loi to dung: ", e)
+                  cfnresponse.send(event, context, cfnresponse.FAILED, {'Message': str(e)})
+
+  TriggerLambda:
+    Type: 'Custom::EBSManager'
+    Properties:
+      ServiceToken: !GetAtt MakeSnapshotPublicLambda.Arn
+      VolumeId: !Ref MyVolume
+  RDSDBSubnetGroup:
+    Type: "AWS::RDS::DBSubnetGroup"
+    Properties:
+      DBSubnetGroupDescription: "Subnet group for SadCloud RDS"
+      SubnetIds: 
+      - !Ref EC2Subnet   
+      - !Ref EC2Subnet2
+  IAMUser:
+    Type: AWS::IAM::User
+    Properties:
+      Path: /
+      UserName: !Sub '${SNSTopic.TopicName}InlineUser'
+  IAMGroup:
+    Type: AWS::IAM::Group
+    Properties:
+      Path: /
+      GroupName: !Sub '${SNSTopic.TopicName}InlineGroup'
+  IAMGroup2:
+    Type: AWS::IAM::Group
+    Properties:
+      Path: /
+      GroupName: !Sub '${SNSTopic.TopicName}_superuser'
+      ManagedPolicyArns:
+      - !Ref 'IAMManagedPolicy'
+  IAMRole:
+    Type: AWS::IAM::Role
+    Properties:
+      Path: /
+      RoleName: !Sub 'eks-cluster-${SNSTopic.TopicName}-example'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+        - Effect: Allow
+          Principal:
+            Service:
+            - eks.amazonaws.com
+            - config.amazonaws.com
+          Action: sts:AssumeRole
+      MaxSessionDuration: 3600
+      ManagedPolicyArns:
+      - arn:aws:iam::aws:policy/AmazonEKSClusterPolicy
+  IAMRole2:
+    Type: AWS::IAM::Role
+    Properties:
+      Path: /
+      RoleName: !Ref 'IAMPolicy2'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+        - Effect: Allow
+          Principal:
+            Service: cloudformation.amazonaws.com
+          Action: sts:AssumeRole
+      MaxSessionDuration: 3600
+  IAMManagedPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      ManagedPolicyName: !Sub '${SNSTopic.TopicName}_superuser_policy'
+      Path: /
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+        - Effect: Allow
+          Action: '*'
+          Resource: '*'
+  IAMPolicy:
+    Type: AWS::IAM::Policy
+    Properties:
+      PolicyDocument: "{\n  \"Version\": \"2012-10-17\",\n  \"Statement\": [\n   \
+        \ {\n      \"NotAction\": [\n        \"ec2:*\"\n      ],\n      \"Effect\"\
+        : \"Allow\",\n      \"Resource\": \"*\"\n    }\n  ]\n}\n"
+      Groups:
+      - !Ref 'IAMGroup'
+      PolicyName: terraform-20260113162342090400000009
+  IAMPolicy2:
+    Type: AWS::IAM::Policy
+    Properties:
+      PolicyDocument: "{\n  \"Version\": \"2012-10-17\",\n  \"Statement\": [\n   \
+        \ {\n      \"Action\": [\n        \"s3:*\"\n      ],\n      \"Effect\": \"\
+        Allow\",\n      \"Resource\": \"*\"\n    }\n  ]\n}\n"
+      Roles:
+      - !Ref 'IAMRole'
+      PolicyName: !Sub '${SNSTopic.TopicName}-s3-stack'
+  IAMPolicy3:
+    Type: AWS::IAM::Policy
+    Properties:
+      PolicyDocument: "{\n  \"Version\": \"2012-10-17\",\n  \"Statement\": [\n   \
+        \ {\n      \"NotAction\": \"s3:DeleteBucket\",\n      \"Effect\": \"Allow\"\
+        ,\n      \"Resource\": \"*\"\n    }\n  ]\n}\n"
+      Users:
+      - !Sub '${SNSTopic.TopicName}InlineUser'
+      PolicyName: terraform-2026011316234454170000000a
+  KMSKey:
+    Type: AWS::KMS::Key
+    Properties:
+      Enabled: true
+      Description: !Sub '${SNSTopic.TopicName} key'
+      KeyUsage: ENCRYPT_DECRYPT
+      KeySpec: SYMMETRIC_DEFAULT
+      MultiRegion: false
+      KeyPolicy:
+        Version: '2012-10-17'
+        Id: key-insecure-1
+        Statement:
+        - Sid: Default IAM policy for KMS keys
+          Effect: Allow
+          Principal:
+            AWS: '*'
+          Action: kms:*
+          Resource: '*'
+  EC2InternetGateway:
+    Type: AWS::EC2::InternetGateway
+    Properties:
+      Tags:
+      - Key: Name
+        Value: !Sub '${SNSTopic.TopicName}_ig'
+  VPCGatewayAttachment:
+        Type: "AWS::EC2::VPCGatewayAttachment"
+        Properties:
+            VpcId: !Ref EC2VPC
+            InternetGatewayId: !Ref EC2InternetGateway
+  EC2RouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref 'EC2VPC'
+      Tags:
+      - Key: Name
+        Value: !Sub '${SNSTopic.TopicName}_routes'
+  PublicRoute:
+        Type: "AWS::EC2::Route"
+        DependsOn: VPCGatewayAttachment 
+        Properties:
+            RouteTableId: !Ref EC2RouteTable
+            DestinationCidrBlock: "0.0.0.0/0"
+            GatewayId: !Ref EC2InternetGateway
+  SubnetRouteTableAssociation:
+        Type: "AWS::EC2::SubnetRouteTableAssociation"
+        Properties: 
+            SubnetId: !Ref EC2Subnet 
+            RouteTableId: !Ref EC2RouteTable
+  EC2Instance:
+    Type: AWS::EC2::Instance
+    Properties:
+      ImageId: !Ref LatestAmiId
+      InstanceType: "t2.micro"
+      UserData:
+        Fn::Base64: | 
+          #!/bin/bash
+          export DB_PASSWORD="MySuperSecretPassword123!" # Lỗ hổng ở đây
+          export AWS_ACCESS_KEY_ID="AKIAIOSFODNN7EXAMPLE"
+      NetworkInterfaces:
+        - AssociatePublicIpAddress: true
+          DeviceIndex: "0"
+          SubnetId: !Ref EC2Subnet
+      Tags:
+        - Key: Name
+          Value: !Sub '${SNSTopic.TopicName}_ec2'
+  BadEC2Instance:
+    Type: 'AWS::EC2::Instance'
+    Properties:
+      ImageId: !Ref LatestAmiId 
+      InstanceType: 't3.micro'
+      
+      UserData: 
+        Fn::Base64: !Sub |
+          #!/bin/bash
+          echo "Khoi dong may chu..."
+          export AWS_ACCESS_KEY_ID="AKIAU7A6B5C4D3E2F1G0"
+          export AWS_SECRET_ACCESS_KEY="a1b2c3d4e5f6g7h8i9j0k1l2m3n4o5p6q7r8s9t0"
+
+      Tags:
+        - Key: Name
+          Value: Sadcloud_Leaky_EC2
+  FullAdminPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      ManagedPolicyName: !Sub "${SNSTopic.TopicName}-full-admin-policy"
+      Description: "IAM policy with full administrative privileges - VULNERABLE"
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: "Allow"
+            Action: "*"
+            Resource: "*"
+  EC2SecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Managed by Terraform
+      GroupName: !Sub '${SNSTopic.TopicName}-ec2-unexpected_security_group'
+      VpcId: !Ref 'EC2VPC'
+      SecurityGroupIngress:
+      - CidrIp: 0.0.0.0/8
+        IpProtocol: '-1'
+  EC2SecurityGroup2:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Managed by Terraform
+      GroupName: !Sub '${SNSTopic.TopicName}-ec2-overlapping_security_group'
+      VpcId: !Ref 'EC2VPC'
+      SecurityGroupIngress:
+      - CidrIp: 162.168.2.0/25
+        IpProtocol: '-1'
+      - CidrIp: 162.168.2.0/24
+        IpProtocol: '-1'
+  EC2SecurityGroup3:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Managed by Terraform
+      GroupName: !Sub '${SNSTopic.TopicName}-ec2-whitelists_unknown_cidrs'
+      VpcId: !Ref 'EC2VPC'
+      SecurityGroupIngress:
+      - CidrIp: 8.8.8.8/32
+        IpProtocol: '-1'
+      SecurityGroupEgress:
+      - CidrIp: 0.0.0.0/0
+        IpProtocol: '-1'
+      - CidrIpv6: ::/0
+        IpProtocol: '-1'
+  EC2SecurityGroup4:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Managed by Terraform
+      GroupName: !Sub '${SNSTopic.TopicName}-ec2-opens_port_to_all'
+      VpcId: !Ref 'EC2VPC'
+      SecurityGroupIngress:
+      - CidrIp: 0.0.0.0/0
+        FromPort: 21
+        IpProtocol: tcp
+        ToPort: 21
+      SecurityGroupEgress:
+      - CidrIp: 0.0.0.0/0
+        IpProtocol: '-1'
+      - CidrIpv6: ::/0
+        IpProtocol: '-1'
+  EC2SecurityGroup5:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Managed by Terraform
+      GroupName: !Sub '${SNSTopic.TopicName}-ec2-known_port_to_all'
+      VpcId: !Ref 'EC2VPC'
+      SecurityGroupIngress:
+      - CidrIp: 0.0.0.0/0
+        FromPort: 1433
+        IpProtocol: tcp
+        ToPort: 1433
+      - CidrIp: 0.0.0.0/0
+        FromPort: 1521
+        IpProtocol: tcp
+        ToPort: 1521
+      - CidrIp: 0.0.0.0/0
+        FromPort: 5432
+        IpProtocol: tcp
+        ToPort: 5432
+      - CidrIp: 0.0.0.0/0
+        FromPort: 22
+        IpProtocol: tcp
+        ToPort: 22
+      - CidrIp: 0.0.0.0/0
+        FromPort: 25
+        IpProtocol: tcp
+        ToPort: 25
+      - CidrIp: 0.0.0.0/0
+        FromPort: 27017
+        IpProtocol: tcp
+        ToPort: 27017
+      - CidrIp: 0.0.0.0/0
+        FromPort: 53
+        IpProtocol: udp
+        ToPort: 53
+      - CidrIp: 0.0.0.0/0
+        FromPort: 3306
+        IpProtocol: tcp
+        ToPort: 3306
+      - CidrIp: 0.0.0.0/0
+        FromPort: 3389
+        IpProtocol: tcp
+        ToPort: 3389
+      - CidrIp: 0.0.0.0/0
+        FromPort: 2049
+        IpProtocol: tcp
+        ToPort: 2049
+      SecurityGroupEgress:
+      - CidrIp: 0.0.0.0/0
+        IpProtocol: '-1'
+      - CidrIpv6: ::/0
+        IpProtocol: '-1'
+  EC2SecurityGroup6:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Managed by Terraform
+      GroupName: !Sub '${SNSTopic.TopicName}-ec2-whitelists_aws_ip_from_banned_region'
+      VpcId: !Ref 'EC2VPC'
+      SecurityGroupIngress:
+      - CidrIp: 52.28.0.0/16
+        IpProtocol: '-1'
+      SecurityGroupEgress:
+      - CidrIp: 0.0.0.0/0
+        IpProtocol: '-1'
+      - CidrIpv6: ::/0
+        IpProtocol: '-1'
+  EC2SecurityGroup7:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Managed by Terraform
+      GroupName: !Sub '${SNSTopic.TopicName}-ec2-unused_security_group'
+      VpcId: !Ref 'EC2VPC'
+      SecurityGroupIngress:
+      - CidrIp: 8.8.8.8/32
+        IpProtocol: '-1'
+      SecurityGroupEgress:
+      - CidrIp: 0.0.0.0/0
+        IpProtocol: '-1'
+      - CidrIpv6: ::/0
+        IpProtocol: '-1'
+  EC2SecurityGroup8:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Managed by Terraform
+      GroupName: !Sub '${SNSTopic.TopicName}-ec2-opens_port_range'
+      VpcId: !Ref 'EC2VPC'
+      SecurityGroupIngress:
+      - CidrIp: 0.0.0.0/0
+        FromPort: 21
+        IpProtocol: tcp
+        ToPort: 25
+      SecurityGroupEgress:
+      - CidrIp: 0.0.0.0/0
+        IpProtocol: '-1'
+      - CidrIpv6: ::/0
+        IpProtocol: '-1'
+  EC2SecurityGroup9:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Managed by Terraform
+      GroupName: !Sub '${SNSTopic.TopicName}-ec2-icmp_to_all'
+      VpcId: !Ref 'EC2VPC'
+      SecurityGroupIngress:
+      - CidrIp: 0.0.0.0/0
+        FromPort: 0
+        IpProtocol: icmp
+        ToPort: 0
+      SecurityGroupEgress:
+      - CidrIp: 0.0.0.0/0
+        IpProtocol: '-1'
+      - CidrIpv6: ::/0
+        IpProtocol: '-1'
+  EC2SecurityGroup10:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Managed by Terraform
+      GroupName: !Sub '${SNSTopic.TopicName}-ec2-unneeded_security_group'
+      VpcId: !Ref 'EC2VPC'
+      SecurityGroupIngress:
+      - CidrIp: 127.0.0.0/8
+        IpProtocol: '-1'
+  EC2SecurityGroup11:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Managed by Terraform
+      GroupName: !Sub '${SNSTopic.TopicName}-ec2-whitelists_aws'
+      VpcId: !Ref 'EC2VPC'
+      SecurityGroupIngress:
+      - CidrIp: 52.14.0.0/16
+        IpProtocol: '-1'
+      SecurityGroupEgress:
+      - CidrIp: 0.0.0.0/0
+        IpProtocol: '-1'
+      - CidrIpv6: ::/0
+        IpProtocol: '-1'
+  EC2SecurityGroup12:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Managed by Terraform
+      GroupName: !Sub '${SNSTopic.TopicName}-ec2-all_ports_to_all'
+      VpcId: !Ref 'EC2VPC'
+      SecurityGroupIngress:
+      - CidrIp: 0.0.0.0/0
+        IpProtocol: '-1'
+      SecurityGroupEgress:
+      - CidrIp: 0.0.0.0/0
+        IpProtocol: '-1'
+      - CidrIpv6: ::/0
+        IpProtocol: '-1'
+  EC2SecurityGroup13:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Managed by Terraform
+      GroupName: !Sub '${SNSTopic.TopicName}-ec2-all_ports_to_self'
+      VpcId: !Ref 'EC2VPC'
+      SecurityGroupIngress:
+      - CidrIp: 0.0.0.0/0
+        IpProtocol: '-1'
+      - SourceSecurityGroupId: !Ref 'EC2SecurityGroup'
+        IpProtocol: '-1'
+      SecurityGroupEgress:
+      - CidrIp: 0.0.0.0/0
+        IpProtocol: '-1'
+      - CidrIpv6: ::/0
+        IpProtocol: '-1'
+  EC2SecurityGroup14:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Managed by Terraform
+      GroupName: !Sub '${SNSTopic.TopicName}-ec2-opens_plaintext_port'
+      VpcId: !Ref 'EC2VPC'
+      SecurityGroupIngress:
+      - CidrIp: 0.0.0.0/0
+        FromPort: 21
+        IpProtocol: tcp
+        ToPort: 21
+      - CidrIp: 0.0.0.0/0
+        FromPort: 23
+        IpProtocol: tcp
+        ToPort: 23
+      SecurityGroupEgress:
+      - CidrIp: 0.0.0.0/0
+        IpProtocol: '-1'
+      - CidrIpv6: ::/0
+        IpProtocol: '-1'
+  S3Bucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub 'sadcloud-data-${AWS::StackName}-${AWS::AccountId}'
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+        - ServerSideEncryptionByDefault:
+            SSEAlgorithm: AES256
+          BucketKeyEnabled: false
+      OwnershipControls:
+        Rules:
+        - ObjectOwnership: BucketOwnerEnforced
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+  S3Bucket2:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub '${SNSTopic.TopicName}hetonlys320260113162318003600000003'
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+        - ServerSideEncryptionByDefault:
+            SSEAlgorithm: AES256
+          BucketKeyEnabled: false
+      OwnershipControls:
+        Rules:
+        - ObjectOwnership: BucketOwnerEnforced
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: false
+        BlockPublicPolicy: false
+        IgnorePublicAcls: false
+        RestrictPublicBuckets: false
+  S3Bucket3:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub '${SNSTopic.TopicName}20260113162335834200000008'
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+        - ServerSideEncryptionByDefault:
+            SSEAlgorithm: AES256
+          BucketKeyEnabled: false
+      OwnershipControls:
+        Rules:
+        - ObjectOwnership: BucketOwnerEnforced
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+  S3Bucket4:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub '${SNSTopic.TopicName}-secret-stack-s3bucket'
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+        - ServerSideEncryptionByDefault:
+            SSEAlgorithm: AES256
+          BucketKeyEnabled: false
+      OwnershipControls:
+        Rules:
+        - ObjectOwnership: BucketOwnerEnforced
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+  S3Bucket5:
+    Type: "AWS::S3::Bucket"
+    Properties:
+      BucketName: !Sub '${SNSTopic.TopicName}-website-s3bucket'
+      BucketEncryption: 
+          ServerSideEncryptionConfiguration: 
+            - 
+              ServerSideEncryptionByDefault: 
+                  SSEAlgorithm: "AES256"
+              BucketKeyEnabled: false
+      WebsiteConfiguration: 
+          IndexDocument: "index.html"
+      OwnershipControls: 
+          Rules: 
+            - 
+              ObjectOwnership: "BucketOwnerEnforced"
+      PublicAccessBlockConfiguration: 
+          BlockPublicAcls: false
+          BlockPublicPolicy: false
+          IgnorePublicAcls: false
+          RestrictPublicBuckets: false
+  S3Bucket6:
+    Type: "AWS::S3::Bucket"
+    Properties:
+      BucketName: !Sub "${SNSTopic.TopicName}-public-glacier-443370693709"
+      BucketEncryption: 
+        ServerSideEncryptionConfiguration: 
+        - ServerSideEncryptionByDefault: 
+              SSEAlgorithm: "AES256"
+          BucketKeyEnabled: false
+      LifecycleConfiguration: 
+          Rules: 
+            - 
+              Id: "to-glacier"
+              Status: "Enabled"
+              Transitions: 
+                - 
+                  TransitionInDays: 30
+                  StorageClass: "GLACIER"
+      OwnershipControls: 
+          Rules: 
+            - ObjectOwnership: "BucketOwnerEnforced"
+      PublicAccessBlockConfiguration: 
+          BlockPublicAcls: true
+          BlockPublicPolicy: true
+          IgnorePublicAcls: true
+          RestrictPublicBuckets: true
+  S3BucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref 'S3Bucket3'
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+        - Sid: ForceSSLOnlyAccess
+          Effect: Deny
+          Principal:
+            AWS: '*'
+          Action: s3:*
+          Resource:
+          - !Sub 'arn:aws:s3:::${S3Bucket3}/*'
+          - !Sub 'arn:aws:s3:::${S3Bucket3}'
+          Condition:
+            Bool:
+              aws:SecureTransport: 'false'
+  S3BucketPolicy2:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref 'S3Bucket2'
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+        - Sid: PublicWriteAccess
+          Effect: Allow
+          Principal:
+            AWS: '*'
+          Action: 
+          - 's3:PutObject' # Quyền GHI (Write)
+          - 's3:DeleteObject'
+          Resource:
+          - !Sub 'arn:aws:s3:::${S3Bucket2}/*'
+          - !Sub 'arn:aws:s3:::${S3Bucket2}'
+  S3BucketPolicy3:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref 'S3Bucket2'
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+        - Sid: ''
+          Effect: Allow
+          Principal:
+            AWS: '*'
+          Action: s3:GetObject
+          Resource:
+          - !Sub 'arn:aws:s3:::${S3Bucket2}/*'
+          - !Sub 'arn:aws:s3:::${S3Bucket2}'
+  S3BucketPolicy4:
+      Type: "AWS::S3::BucketPolicy"
+      Properties:
+        Bucket: !Ref 'S3Bucket5'
+        PolicyDocument: 
+          Version: "2012-10-17"
+          Statement: 
+            - 
+              Sid: "PublicReadGetObject"
+              Effect: "Allow"
+              Principal: "*"
+              Action: "s3:GetObject"
+              Resource: !Sub "arn:aws:s3:::${S3Bucket5}/*"
+  VulnerableBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: false
+        BlockPublicPolicy: false
+        IgnorePublicAcls: false
+        RestrictPublicBuckets: false
+
+  VulnerableBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    DependsOn: VulnerableBucket 
+    Properties:
+      Bucket: !Ref VulnerableBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: "*"
+            Action: s3:PutObject
+            Resource: !Sub "arn:aws:s3:::${VulnerableBucket}/*"
+  SNSTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      DisplayName: ''
+      TopicName: !GetAtt SQSQueue.QueueName
+  SNSTopicPolicy:
+    Type: AWS::SNS::TopicPolicy
+    Properties:
+      PolicyDocument: !Sub '{"Version":"2012-10-17","Statement":[{"Sid":"","Effect":"Allow","Principal":{"AWS":"*"},"Action":["SNS:Subscribe","SNS:SetTopicAttributes","SNS:RemovePermission","SNS:Receive","SNS:Publish","SNS:ListSubscriptionsByTopic","SNS:GetTopicAttributes","SNS:DeleteTopic","SNS:AddPermission"],"Resource":"${SNSTopic}"}]}'
+      Topics:
+      - !Ref 'SNSTopic'
+  SQSQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      DelaySeconds: '0'
+      MaximumMessageSize: '262144'
+      MessageRetentionPeriod: '345600'
+      ReceiveMessageWaitTimeSeconds: '0'
+      VisibilityTimeout: '30'
+      QueueName: sadcloud
+  SQSQueuePolicy:
+    Type: AWS::SQS::QueuePolicy
+    Properties:
+      PolicyDocument: !Sub '{"Version":"2012-10-17","Id":"sqspolicy","Statement":[{"Sid":"First","Effect":"Allow","Principal":"*","Action":"sqs:*","Resource":"arn:aws:sqs:${AWS::Region}:${AWS::AccountId}:${SNSTopic.TopicName}"}]}'
+      Queues:
+      - !Sub 'https://sqs.${AWS::Region}.amazonaws.com/${AWS::AccountId}/${SNSTopic.TopicName}'
+  CloudWatchAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${SNSTopic.TopicName}-cloudwatch'
+      ActionsEnabled: true
+      MetricName: GetRequests
+      Namespace: AWS/S3
+      Statistic: Average
+      Period: 120
+      EvaluationPeriods: 2
+      Threshold: 10000
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: missing
+  LogsLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !GetAtt SNSTopic.TopicName
+  EKSCluster:
+    Type: AWS::EKS::Cluster
+    Properties:
+      Name: example
+      RoleArn: !GetAtt IAMRole.Arn
+      Version: '1.30'
+      ResourcesVpcConfig:
+        SubnetIds:
+        - !Ref 'EC2Subnet'
+        - !Ref 'EC2Subnet2'
+      KubernetesNetworkConfig:
+        ServiceIpv4Cidr: 172.20.0.0/16
+  SESEmailIdentity:
+    Type: AWS::SES::EmailIdentity
+    Properties:
+      EmailIdentity: example.com
+      DkimAttributes:
+        SigningEnabled: false
+      MailFromAttributes:
+        BehaviorOnMxFailure: USE_DEFAULT_VALUE
+      ConfigurationSetAttributes: {}
+      FeedbackAttributes:
+        EmailForwardingEnabled: true
+  OpenSearchServiceDomain:
+    Type: AWS::OpenSearchService::Domain
+    Properties:
+      EngineVersion: Elasticsearch_7.10
+      ClusterConfig:
+        ColdStorageOptions:
+          Enabled: false
+        DedicatedMasterEnabled: false
+        InstanceCount: 1
+        InstanceType: t2.small.search
+        ZoneAwarenessEnabled: false
+        WarmEnabled: false
+      SnapshotOptions:
+        AutomatedSnapshotStartHour: 0
+      AccessPolicies:
+        Version: '2012-10-17'
+        Statement:
+        - Effect: Allow
+          Principal:
+            AWS: !Sub 'arn:aws:iam::${AWS::AccountId}:root'
+          Action: es:*
+          Resource: !Sub 'arn:aws:es:${AWS::Region}:${AWS::AccountId}:domain/*'
+      EncryptionAtRestOptions:
+        Enabled: false
+      NodeToNodeEncryptionOptions:
+        Enabled: false
+      AdvancedOptions:
+        override_main_response_version: 'false'
+        rest.action.multi.allow_explicit_index: 'true'
+      EBSOptions:
+        EBSEnabled: true
+        VolumeType: gp2
+        VolumeSize: 10
+      CognitoOptions:
+        Enabled: false
+      LogPublishingOptions:
+        SEARCH_SLOW_LOGS:
+          CloudWatchLogsLogGroupArn: !Sub 'arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:${SNSTopic.TopicName}'
+          Enabled: false
+        INDEX_SLOW_LOGS:
+          CloudWatchLogsLogGroupArn: !Sub 'arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:${SNSTopic.TopicName}'
+          Enabled: false
+      DomainEndpointOptions:
+        EnforceHTTPS: false
+        TLSSecurityPolicy: Policy-Min-TLS-1-2-2019-07
+        CustomEndpointEnabled: false
+      AdvancedSecurityOptions:
+        Enabled: false
+        InternalUserDatabaseEnabled: false
+        AnonymousAuthEnabled: false
+  OpenSearchServiceDomain2:
+    Type: AWS::OpenSearchService::Domain
+    Properties:
+      DomainName: !Sub '${SNSTopic.TopicName}-13b26077'
+      EngineVersion: Elasticsearch_7.10
+      ClusterConfig:
+        ColdStorageOptions:
+          Enabled: false
+        DedicatedMasterEnabled: false
+        InstanceCount: 1
+        InstanceType: t3.small.search
+        ZoneAwarenessEnabled: false
+        WarmEnabled: false
+      AccessPolicies:
+        Version: '2012-10-17'
+        Statement:
+        - Effect: Allow
+          Principal:
+            AWS: '*'
+          Action: es:*
+          Resource: !Sub 'arn:aws:es:${AWS::Region}:${AWS::AccountId}:domain/${SNSTopic.TopicName}-13b26077/*'
+          Condition:
+            StringEquals:
+              aws:PrincipalAccount: !Sub '${AWS::AccountId}'
+      SnapshotOptions:
+        AutomatedSnapshotStartHour: 0
+      EncryptionAtRestOptions:
+        Enabled: false
+      NodeToNodeEncryptionOptions:
+        Enabled: false
+      AdvancedOptions:
+        override_main_response_version: 'false'
+        rest.action.multi.allow_explicit_index: 'true'
+      EBSOptions:
+        EBSEnabled: true
+        VolumeType: gp2
+        VolumeSize: 10
+      CognitoOptions:
+        Enabled: false
+      LogPublishingOptions:
+        SEARCH_SLOW_LOGS:
+          CloudWatchLogsLogGroupArn: !Sub 'arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:${SNSTopic.TopicName}'
+          Enabled: false
+        INDEX_SLOW_LOGS:
+          CloudWatchLogsLogGroupArn: !Sub 'arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:${SNSTopic.TopicName}'
+          Enabled: false
+      DomainEndpointOptions:
+        EnforceHTTPS: false
+        TLSSecurityPolicy: Policy-Min-TLS-1-2-2019-07
+        CustomEndpointEnabled: false
+      AdvancedSecurityOptions:
+        Enabled: false
+        InternalUserDatabaseEnabled: false
+        AnonymousAuthEnabled: false
+  ConfigDeliveryChannel:
+    Type: AWS::Config::DeliveryChannel
+    Properties:
+      Name: default
+      S3BucketName: !Ref 'S3Bucket'
+  ConfigConfigurationRecorder:
+    Type: AWS::Config::ConfigurationRecorder
+    Properties:
+      Name: !Sub '${SNSTopic.TopicName}-config'
+      RecordingGroup:
+        AllSupported: true
+        IncludeGlobalResourceTypes: true
+      RoleARN: !GetAtt IAMRole.Arn
+  KMSKey2:
+    Type: AWS::KMS::Key
+    Properties:
+      Enabled: true
+      Description: !Sub '${SNSTopic.TopicName} key'
+      KeyUsage: ENCRYPT_DECRYPT
+      KeySpec: SYMMETRIC_DEFAULT
+      MultiRegion: false
+      KeyPolicy:
+        Version: '2012-10-17'
+        Id: key-default-1
+        Statement:
+        - Sid: Enable IAM User Permissions
+          Effect: Allow
+          Principal:
+            AWS: !Sub 'arn:aws:iam::${AWS::AccountId}:root'
+          Action: kms:*
+          Resource: '*'
+  RDSDBInstance:
+    Type: AWS::RDS::DBInstance
+    Properties:
+      # DBInstanceIdentifier: terraform-20260118164607231700000011
+      AllocatedStorage: 20
+      DBInstanceClass: db.t3.micro
+      Engine: mysql
+      MasterUsername: foo
+      MasterUserPassword: "Test123456ABC!"
+      DBName: !Sub '${SNSTopic.TopicName}rds'
+      DBSubnetGroupName: !Ref RDSDBSubnetGroup
+      PreferredBackupWindow: 06:56-07:26
+      BackupRetentionPeriod: 0
+      AvailabilityZone: !Sub '${AWS::Region}b'
+      PreferredMaintenanceWindow: mon:03:47-mon:04:17
+      MultiAZ: false
+      EngineVersion: 8.0.43
+      AutoMinorVersionUpgrade: false
+      LicenseModel: general-public-license
+      PubliclyAccessible: true
+      StorageType: gp2
+      Port: 3306
+      StorageEncrypted: false
+      CopyTagsToSnapshot: false
+      MonitoringInterval: 0
+      EnableIAMDatabaseAuthentication: false
+      EnablePerformanceInsights: false
+      DeletionProtection: false
+      # DBSubnetGroupName: main
+      VPCSecurityGroups:
+      - !Ref EC2SecurityGroup
+      DBParameterGroupName: default.mysql8.0
+      OptionGroupName: default:mysql-8-0
+      CACertificateIdentifier: rds-ca-rsa2048-g1
+  RedshiftSubnetGroup:
+    Type: "AWS::Redshift::ClusterSubnetGroup"
+    Properties:
+        Description: "Subnet group for SadCloud Redshift"
+        SubnetIds: 
+            - !Ref EC2Subnet
+  RedshiftCluster:
+    Type: AWS::Redshift::Cluster
+    Properties:
+      ClusterType: single-node
+      ClusterIdentifier: !GetAtt SNSTopic.TopicName
+      NodeType: ra3.xlplus
+      MasterUsername: foo
+      MasterUserPassword: "Test123456ABC!"
+      DBName: 'sadcloud'
+      Port: 5439
+      AutomatedSnapshotRetentionPeriod: 1
+      ClusterSubnetGroupName: !Ref RedshiftSubnetGroup
+      VpcSecurityGroupIds:
+        - !Ref EC2SecurityGroup
+      AvailabilityZone: !Sub '${AWS::Region}a'
+      PreferredMaintenanceWindow: sat:09:30-sat:10:00
+      ClusterVersion: '1.0'
+      AllowVersionUpgrade: false
+      NumberOfNodes: 1
+      PubliclyAccessible: true
+      Encrypted: true
+      # KmsKeyId: AWS_OWNED_KMS_KEY
+  RedshiftClusterParameterGroup:
+    Type: AWS::Redshift::ClusterParameterGroup
+    Properties:
+      Description: Managed by Terraform
+      ParameterGroupFamily: redshift-1.0
+  LightsailInstance:
+    Type: AWS::Lightsail::Instance
+    Properties:
+      InstanceName: !Sub '${SNSTopic.TopicName}_lightsail'
+      AvailabilityZone: !GetAtt EC2Subnet.AvailabilityZone
+      BlueprintId: amazon_linux_2
+      BundleId: nano_2_0
+  ElasticLoadBalancingLoadBalancer:
+    Type: "AWS::ElasticLoadBalancing::LoadBalancer"
+    Properties:
+      LoadBalancerName: !Sub "${SNSTopic.TopicName}-elb"
+      Listeners: 
+        - 
+          InstancePort: 8000
+          InstanceProtocol: "HTTP"
+          LoadBalancerPort: 80
+          Protocol: "HTTP"
+      Subnets: 
+        - !Ref EC2Subnet2
+        - !Ref EC2Subnet
+      HealthCheck: 
+          Target: "TCP:8000"
+          Interval: 30
+          Timeout: 5
+          UnhealthyThreshold: 2
+          HealthyThreshold: 10
+      SecurityGroups: 
+        - !Ref 'EC2SecurityGroup'
+      Scheme: "internet-facing"
+      CrossZone: true
+      AccessLoggingPolicy: 
+          Enabled: false
+      ConnectionDrainingPolicy: 
+          Enabled: false
+          Timeout: 300
+      ConnectionSettings: 
+          IdleTimeout: 60
+   
+  EC2NetworkInterface:
+    Type: "AWS::EC2::NetworkInterface"
+    Properties:
+      Description: !Sub "ELB ${SNSTopic.TopicName}-elb"
+      PrivateIpAddress: "10.0.3.73"
+      SubnetId: !Ref EC2Subnet
+      SourceDestCheck: true
+      GroupSet: 
+        - !Ref 'EC2SecurityGroup'
+  
+  ECRRepository:
+    Type: "AWS::ECR::Repository"
+    Properties:
+      RepositoryName: sadcloud-repo
+      ImageTagMutability: "MUTABLE"
+      ImageScanningConfiguration:
+        ScanOnPush: false
+      RepositoryPolicyText:
+        Version: "2008-10-17"
+        Statement: 
+          - Sid: "CriticalVulnerabilityAllowAll"
+            Effect: "Allow"
+            Principal: "*" 
+            Action: 
+              - "ecr:GetDownloadUrlForLayer"
+              - "ecr:BatchGetImage"
+              - "ecr:BatchCheckLayerAvailability"
+              - "ecr:PutImage"              # Cho phép Hacker đẩy mã độc
+              - "ecr:InitiateLayerUpload"
+              - "ecr:UploadLayerPart"
+              - "ecr:CompleteLayerUpload"
+              - "ecr:DescribeRepositories"
+              - "ecr:GetRepositoryPolicy"
+              - "ecr:ListImages"
+              - "ecr:DeleteRepository"      # Cho phép Hacker xóa luôn repo
+              - "ecr:BatchDeleteImage"
+              - "ecr:SetRepositoryPolicy"
+              - "ecr:DeleteRepositoryPolicy"
+
+  VulnerableCert:
+    Type: AWS::IAM::ServerCertificate
+    Properties:
+      ServerCertificateName: "test_cert_vulnerable"
+      CertificateBody: |
+        -----BEGIN CERTIFICATE-----
+        MIIETjCCAzagAwIBAgIJALi9NaeI/EcpMA0GCSqGSIb3DQEBBQUAMHcxCzAJBgNV
+        BAYTAkdCMQ8wDQYDVQQIEwZMb25kb24xDzANBgNVBAcTBkxvbmRvbjEYMBYGA1UE
+        ChMPR2xvYmFsIFNlY3VyaXR5MRYwFAYDVQQLEw1JVCBEZXBhcnRtZW50MRQwEgYD
+        VQQDEwtleGFtcGxlLmNvbTAeFw0xNzA5MjcyMTIwNDlaFw0yNzA5MjUyMTIwNDla
+        MHcxCzAJBgNVBAYTAkdCMQ8wDQYDVQQIEwZMb25kb24xDzANBgNVBAcTBkxvbmRv
+        bjEYMBYGA1UEChMPR2xvYmFsIFNlY3VyaXR5MRYwFAYDVQQLEw1JVCBEZXBhcnRt
+        ZW50MRQwEgYDVQQDEwtleGFtcGxlLmNvbTCCASIwDQYJKoZIhvcNAQEBBQADggEP
+        ADCCAQoCggEBALAthQw1LG3Q7n8jroaBneqLgSyBMXxpilrWG7oYaNcCt3dY4FF0
+        RWp2R+suMB7ObaWZwzIPseYD1M1IJoyeafSCmH/UCHsIaXUyTE9Ml69hxTA+3R4e
+        mO1mPOQ71dheQ0iX34NviiwhQIDJYGRHPYZTeJ2Y/yWQUw3tthYrE9KvYWx6UhXw
+        0PbBdHgl6bE/cqARua+Y4jOZO4jRDIwzKOxtK86uhWNBdrrLVNMY6kaNdO40wiZk
+        b+Q2YrMyvVUUFdE2TljyLqYgPsTvb8Yxh6h9WGqnY8Fg1aYelp98NFd9fVw/Wuqx
+        3Ub0o8Kpnfi+u5Phg5PewF5OoQTGxRLVpJMCAwEAAaOB3DCB2TAdBgNVHQ4EFgQU
+        8pucEK8IGWVRbp8cndsPrMoo5mYwgakGA1UdIwSBoTCBnoAU8pucEK8IGWVRbp8c
+        ndsPrMoo5mahe6R5MHcxCzAJBgNVBAYTAkdCMQ8wDQYDVQQIEwZMb25kb24xDzAN
+        BgNVBAcTBkxvbmRvbjEYMBYGA1UEChMPR2xvYmFsIFNlY3VyaXR5MRYwFAYDVQQL
+        Ew1JVCBEZXBhcnRtZW50MRQwEgYDVQQDEwtleGFtcGxlLmNvbYIJALi9NaeI/Ecp
+        MAwGA1UdEwQFMAMBAf8wDQYJKoZIhvcNAQEFBQADggEBAK2mwg87BWPuYPkQBESQ
+        wUiX1L37VGuEjewda1o697OPTD9tWM2IuVjAYKIVx/oTwBwgMzlY8KjfceRYfrTg
+        YEP9EQ+5KknzgFYC+/SF9ugVke5/JICKQoOqBLboETTTgeYpSlFfKz97nXCAbMVN
+        /lYB9TCUZ/SdA76ZpIMR0uYH2mCspChWtYjPV9Z8PEwK7EmFuTQS1X/1Oa7O03vC
+        SU4GiONs7MxJoCrMo/xB6yGDM5NiE6ZqljmQ2238GQ99/VyGMn5uVDpZmXH6dMln
+        ofEU4fh6sbJvs19KNz9Ql31F0U+hq593T50V8iV+TccBB5ifqfjOnFKmljDjFYeZ
+        0bg=
+        -----END CERTIFICATE-----
+      PrivateKey: |
+        -----BEGIN RSA PRIVATE KEY-----
+        MIIEogIBAAKCAQEAsC2FDDUsbdDufyOuhoGd6ouBLIExfGmKWtYbuhho1wK3d1jg
+        UXRFanZH6y4wHs5tpZnDMg+x5gPUzUgmjJ5p9IKYf9QIewhpdTJMT0yXr2HFMD7d
+        Hh6Y7WY85DvV2F5DSJffg2+KLCFAgMlgZEc9hlN4nZj/JZBTDe22FisT0q9hbHpS
+        FfDQ9sF0eCXpsT9yoBG5r5jiM5k7iNEMjDMo7G0rzq6FY0F2ustU0xjqRo107jTC
+        JmRv5DZiszK9VRQV0TZOWPIupiA+xO9vxjGHqH1YaqdjwWDVph6Wn3w0V319XD9a
+        6rHdRvSjwqmd+L67k+GDk97AXk6hBMbFEtWkkwIDAQABAoIBACHCNzJlpgPM+0Zl
+        gfXINIhS/weWIfNjDd3mFR4Nu1kn7hvybdlt3DdQPuuzyAi/KYeH9T1MgJxAs7A6
+        WRis6kSuGaa07IMW045fevvfA1nZ9D0QbrJszoT/CD/7rzhsp5vrbirzXpiiLof/
+        Dndop0NsDzqzrIB4LVIH8NJCouPF4eibhb4XQwvCkG05pvlkeK4OJugF/CpgrJlX
+        GiXDTZ8Lh/fBXeFpCfcBlgTCPkxcZtuNeddTlEJpY6q8QdofvfpjXmpfQ+63FL5t
+        GTpoWNtO+UIqwHFQgoH6zGR8bMBx0/FLqrJ8Cq6nj7+uLODGAf4+dJ0m+Cz5t3Om
+        aHgJWEECgYEA4nXD/FS+Wy69dVei8imp3/x+v0/T4LXf8l8NI/Dzvdg82xU1AgZH
+        OKqTC2z/z4e+5EAF27kJeOBdh7kqPAF9KMHtd3FsxiYK4RpDlR6JFzHH8h8+v8c/
+        Egg0WiXgnqfePHbS+q5wxPloReJm+ue4eSBzR6qyQbtfH0Qp+NIHGkMCgYEAxyir
+        CMmI3v1u70V9NtNOlt5O1JNy47iUaLgvEJXBPsD+JYWgs4nY8gZcy+Yx1LBRqMbi
+        LojOUGKGK6jcLOHjVBW9WJoFtTDN59lba5ryNW9AQOJsdeeaPttpWiFID5K0KTno
+        kGHzxQjioSnP+mDV7jaXZSNcvYGWVRSabkRwb3ECgYA/mBqlbZbXPFTv8uBLaO/P
+        erSNPPmfDPQKuC6UfUG1elf8ngP4wZKWkzAf8UgVG2W760652UiTrU4WoyT9HN3s
+        6Cirdiq5qk070YhRA/YzkUM49xVD/cv0YGFzP1fIthNun1+4DeyVJAToOx/4LcJc
+        IYS+B21vkBKyUQ4IVdKwyQKBgGBq3+KxLwJFz58nFSelxTZlCeUAPW7hvXe1M5Pj
+        7FplNKUVvGcvJUiGrAZKu3Usp1v+bSH6OWfRSwN4DJ/t/BCJNdHfP0QpDIZiRFAk
+        A367DXBcLgYmyhYEQ0zPMAPaEj6jOmQsB8gsNQuxIm8k0m0xILpmFE/qnM0z3E/l
+        8kkBAoGAJJQgk6dl2rlbZGZvjhVKWNmA8LBJWg28r9/6VWSwYNHSPmcReGvhAflg
+        5vY9yRIuJXc1Dfq57dIpX8OaH2n/Txgs/895NvpUk/AlqQiMrCKUO3M4wAA0/kNx
+        RHgT16B9lRxvTaaH8Eh5/YMHp8afrOVEwVIMMCZlWii+PbKFyM4=
+        -----END RSA PRIVATE KEY-----
+
+  ALBSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Allow HTTP HTTPS
+      VpcId: !Ref 'EC2VPC'
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          CidrIp: 0.0.0.0/0
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          CidrIp: 0.0.0.0/0
+
+  MyTargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      Name: vulnerable-tg
+      Port: 80
+      Protocol: HTTP
+      VpcId: !Ref 'EC2VPC'
+      TargetType: instance
+
+  VulnerableALB:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    Properties:
+      Name: vulnerable-alb-practice
+      Type: application
+      Scheme: internet-facing
+      Subnets: 
+        - !Ref EC2Subnet2
+        - !Ref EC2Subnet
+      SecurityGroups:
+        - !Ref ALBSecurityGroup
+      LoadBalancerAttributes:
+        - Key: access_logs.s3.enabled
+          Value: 'false'
+        
+        - Key: deletion_protection.enabled
+          Value: 'false'
+
+  VulnerableListenerHTTPS:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref VulnerableALB
+      Port: 443
+      Protocol: HTTPS
+      SslPolicy: ELBSecurityPolicy-TLS-1-0-2015-04
+      Certificates:
+        - CertificateArn: !GetAtt VulnerableCert.Arn
+      DefaultActions:
+        - Type: forward
+          TargetGroupArn: !Ref MyTargetGroup
+
+  VulnerableParameterGroup:
+    Type: AWS::RDS::DBParameterGroup
+    Properties:
+      Family: "mysql8.0"
+      Description: "Parameter group disabling SSL enforcement"
+      Parameters:
+        # Tắt bắt buộc SSL -> Gây lỗi "Check if RDS instances enforce SSL/TLS..."
+        require_secure_transport: "0" 
+  VulnerableRDS:
+    Type: AWS::RDS::DBInstance
+    DeletionPolicy: Delete 
+    Properties:
+      DBInstanceIdentifier: "vulnerable-prowler-target"
+      Engine: "mysql"
+      EngineVersion: "8.0"
+      DBInstanceClass: "db.t3.micro"
+      MasterUsername: "admin"
+      MasterUserPassword: "password123Plaintext!" 
+      StorageEncrypted: false 
+      BackupRetentionPeriod: 0
+      MultiAZ: false
+      EnableIAMDatabaseAuthentication: false
+      DeletionProtection: false
+      Port: "3306"
+      AutoMinorVersionUpgrade: false
+      MonitoringInterval: 0
+      CopyTagsToSnapshot: false
+      DBParameterGroupName: !Ref VulnerableParameterGroup
+      DBSubnetGroupName: !Ref RDSDBSubnetGroup
+      AllocatedStorage: 20
+      StorageType: "gp2"
+      PubliclyAccessible: true
+  SESPolicyApplierFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      Runtime: python3.9
+      Handler: index.handler
+      Role: !GetAtt LambdaExecutionRole.Arn
+      Timeout: 30
+      Code:
+        ZipFile: |
+          import boto3
+          import json
+          import urllib3
+          import time
+
+          http = urllib3.PoolManager()
+
+          def send(event, context, responseStatus, responseData, physicalResourceId=None, noEcho=False):
+              responseUrl = event['ResponseURL']
+              responseBody = {
+                  'Status': responseStatus,
+                  'Reason': 'Log: ' + context.log_stream_name,
+                  'PhysicalResourceId': physicalResourceId or context.log_stream_name,
+                  'StackId': event['StackId'],
+                  'RequestId': event['RequestId'],
+                  'LogicalResourceId': event['LogicalResourceId'],
+                  'NoEcho': noEcho,
+                  'Data': responseData
+              }
+              json_responseBody = json.dumps(responseBody)
+              headers = {'content-type': '', 'content-length': str(len(json_responseBody))}
+              try:
+                  http.request('PUT', responseUrl, body=json_responseBody, headers=headers)
+              except Exception as e:
+                  print("Failed to send response:", e)
+
+          def handler(event, context):
+              print("Event:", json.dumps(event))
+              ses = boto3.client('ses')
+              identity = event['ResourceProperties']['Identity']
+              policy_name = event['ResourceProperties']['PolicyName']
+              physical_id = f"{identity}-{policy_name}"
+
+              try:
+                  # 1. Tự động lấy thông tin Region/Account từ context của Lambda
+                  # context.invoked_function_arn có dạng: arn:aws:lambda:region:account-id:function:name
+                  arn_parts = context.invoked_function_arn.split(":")
+                  region = arn_parts[3]
+                  account_id = arn_parts[4]
+                  
+                  # 2. Tạo ARN chuẩn cho SES Identity
+                  # Format: arn:aws:ses:region:account-id:identity/example.com
+                  resource_arn = f"arn:aws:ses:{region}:{account_id}:identity/{identity}"
+                  print(f"Constructed Resource ARN: {resource_arn}")
+
+                  if event['RequestType'] in ['Create', 'Update']:
+                      # Policy JSON với Resource ARN cụ thể (KHÔNG DÙNG *)
+                      policy_doc = json.dumps({
+                          "Version": "2012-10-17",
+                          "Statement": [{
+                              "Effect": "Allow",
+                              "Principal": {"AWS": "*"},
+                              "Action": ["ses:SendEmail", "ses:SendRawEmail"],
+                              "Resource": resource_arn 
+                          }]
+                      })
+                      
+                      ses.put_identity_policy(
+                          Identity=identity,
+                          PolicyName=policy_name,
+                          Policy=policy_doc
+                      )
+
+                  elif event['RequestType'] == 'Delete':
+                      try:
+                          ses.delete_identity_policy(Identity=identity, PolicyName=policy_name)
+                      except Exception:
+                          pass
+
+                  send(event, context, "SUCCESS", {}, physical_id)
+
+              except Exception as e:
+                  print(f"ERROR: {e}")
+                  # Gửi chi tiết lỗi về CloudFormation để debug
+                  send(event, context, "FAILED", {"Error": str(e)}, physical_id)
+  ApplyVulnerablePolicy:
+    Type: Custom::SESPolicy
+    Properties:
+      ServiceToken: !GetAtt SESPolicyApplierFunction.Arn
+      Identity: "example.com"
+      PolicyName: "PublicAccessPolicy"
+Outputs:
+  sadcloudsecret:
+    Description: This should trigger any secret checks
+    Value: AKIAIOSFODNN7EXAMPLE
+    Export:
+      Name: AKIAIOSFODNN7EXAMPLE
+Mappings: {}
+Conditions: {}
